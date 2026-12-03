@@ -9,19 +9,21 @@ import static org.wpilib.units.Units.MilliOhms;
 import static org.wpilib.units.Units.Volts;
 
 import com.pathplanner.lib.auto.AutoBuilder;
-import org.wpilib.math.geometry.Pose2d;
-import org.wpilib.math.geometry.Rotation2d;
-import org.wpilib.math.interpolation.InterpolatingDoubleTreeMap;
-import org.wpilib.smartdashboard.SendableChooser;
-import org.wpilib.smartdashboard.SmartDashboard;
+import frc.robot.subsystems.SwerveDriveSubsystem;
 import org.wpilib.command2.Command;
 import org.wpilib.command2.Commands;
 import org.wpilib.command2.button.CommandXboxController;
+import org.wpilib.command2.button.RobotModeTriggers;
 import org.wpilib.command2.button.Trigger;
-import frc.robot.subsystems.SwerveDriveSubsystem;
-// import frc.robot.subsystems.vision.LimelightVisionSubsystem;
-import yams.mechanisms.swerve.utility.SwerveInputStream;
-import yams.motorcontrollers.simulation.BatterySim;
+import org.wpilib.driverstation.Alliance;
+import org.wpilib.driverstation.MatchState;
+import org.wpilib.math.geometry.Pose2d;
+import org.wpilib.math.geometry.Rotation2d;
+import org.wpilib.math.interpolation.InterpolatingDoubleTreeMap;
+import org.wpilib.tunable.Selectable;
+import org.wpilib.tunable.Tunables;
+import yams.commands2.swerve.SwerveInputStream;
+import yams.core.motorcontrollers.simulation.BatterySim;
 
 /**
  * This class is where the bulk of the robot should be declared. Since Command-based is a "declarative" paradigm, very
@@ -34,24 +36,33 @@ public class RobotContainer
   // Replace with CommandPS4Controller or CommandJoystick if needed
   final         CommandXboxController driverXbox = new CommandXboxController(0);
   // The robot's subsystems and commands are defined here...
-  // Establish a Sendable Chooser that will be able to be sent to the SmartDashboard, allowing selection of desired auto
+  // Establish a Selectable that is published as a tunable, allowing selection of desired auto.
   // Built from PathPlanner's AutoBuilder once the swerve subsystem has configured it, so autos discovered in
   // deploy/pathplanner/autos (e.g. "New Auto") show up automatically.
-  private final SendableChooser<Command> autoChooser;
+  private final Selectable<Command> autoChooser;
 
   private final SwerveDriveSubsystem     swerve          = new SwerveDriveSubsystem();
-  // private final LimelightVisionSubsystem limelightVision = new LimelightVisionSubsystem(swerve);
+  // YALL (Limelight) and PhotonLib have no 2027_alpha7 vendordep yet, so the vision subsystems live in the example's
+  // disabled-vision/ folder, outside the build. Move them back into java/ and restore these once they do.
+//  private final LimelightVisionSubsystem limelightVision = new LimelightVisionSubsystem(swerve);
 //  private final PhotonVisionSubsystem    photonVision    = new PhotonVisionSubsystem(swerve);
 
-  // Toggled by a button press to switch the drive stream between angular velocity (right stick X rotates) and
-  // heading (right stick X/Y picks the desired heading angle) control.
+  // Toggled with the A button to switch the drive stream between angular velocity control (right stick X spins the
+  // robot) and heading control (the right stick points the way the robot should face).
   private       boolean headingControlEnabled = false;
 
-  private final SwerveInputStream driveStream = swerve.getAngularVelocityStream(driverXbox::getLeftY,
-                                                                                 driverXbox::getLeftX,
-                                                                                 ()->driverXbox.getRawAxis(2))
-                                                       .withControllerHeadingAxis(driverXbox::getRightX,
-                                                                                  driverXbox::getRightY)
+  // Field relative drive stream. Xbox sticks read negative when pushed forward/left, so every axis is negated:
+  //  - translation: left stick forward drives away from the driver station, left drives left.
+  //  - angular velocity: right stick right spins clockwise (YAMS' positive rotation is counter-clockwise).
+  //  - heading: the right stick points the direction to face, so up faces away from the driver station.
+  // Translation is alliance relative (flipped on red) by YAMS; the heading axes are flipped here to match, since a
+  // field relative heading is not.
+  private final SwerveInputStream driveStream = swerve.getAngularVelocityStream(() -> -driverXbox.getLeftY(),
+                                                                                 () -> -driverXbox.getLeftX(),
+                                                                                 () -> -driverXbox.getRightX())
+                                                       .withControllerHeadingAxis(
+                                                           () -> -driverXbox.getRightX() * allianceSign(),
+                                                           () -> -driverXbox.getRightY() * allianceSign())
                                                        .withHeadingControl(() -> headingControlEnabled)
                                                        .withDeadband(0.05)
                                                        .withAllianceRelativeControl();
@@ -60,7 +71,7 @@ public class RobotContainer
     configureBatterySim();
 
     autoChooser = AutoBuilder.buildAutoChooser();
-    SmartDashboard.putData("Auto Chooser", autoChooser);
+    Tunables.publish("Auto Chooser", autoChooser);
 
     configureBindings();
   }
@@ -93,12 +104,26 @@ public class RobotContainer
    */
   private void configureBindings()
   {
-    swerve.setDefaultCommand(swerve.drive(driveStream));
-    driverXbox.button(1).whileTrue(swerve.sysIdModule("frontleft"));
-    driverXbox.x().whileTrue(swerve.driveToPointPathPlanner(new Pose2d(Meters.of(3), Meters.of(3), Rotation2d.fromDegrees(180))));
-    driverXbox.y().whileTrue(swerve.driveToPointYAMS(new Pose2d(Meters.of(3), Meters.of(3), Rotation2d.fromDegrees(180))));
-    driverXbox.start().and(driverXbox.back()).onTrue(swerve.zeroGyro());
-    driverXbox.a().toggleOnTrue(Commands.startEnd(() -> headingControlEnabled = true, () -> headingControlEnabled = false));
+    swerve.setDefaultCommand(swerve.driveFieldRelative(driveStream));
+    // Utility (formerly test) mode is for YAMS' live tuning: hold the drive with an idle command so the default drive
+    // command doesn't fight the tuning command. See the "Live tuning" section of the README.
+    RobotModeTriggers.utility().whileTrue(Commands.idle(swerve).withName("Live Tuning"));
+    driverXbox.a().onTrue(Commands.runOnce(() -> headingControlEnabled = !headingControlEnabled));
+    driverXbox.b().whileTrue(swerve.sysIdModule("frontleft"));
+    driverXbox.x().whileTrue(swerve.driveToPose(new Pose2d(Meters.of(3), Meters.of(3), Rotation2d.fromDegrees(180))));
+    driverXbox.y().whileTrue(swerve.driveToPoseYAMS(new Pose2d(Meters.of(3), Meters.of(3), Rotation2d.fromDegrees(180))));
+    driverXbox.menu().and(driverXbox.view()).onTrue(swerve.zeroOdometryHeading());
+  }
+
+  /**
+   * Sign that turns a blue alliance relative input into an alliance relative one: -1 on the red alliance (whose
+   * driver station faces the other way down the field), 1 otherwise.
+   *
+   * @return -1 on the red alliance, 1 otherwise.
+   */
+  private static double allianceSign()
+  {
+    return MatchState.getAlliance().orElse(Alliance.BLUE) == Alliance.RED ? -1 : 1;
   }
 
   /**
